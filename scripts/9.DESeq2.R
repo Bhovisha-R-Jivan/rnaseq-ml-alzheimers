@@ -810,8 +810,280 @@ write.csv(
   na = ""
 )
 
-# -------------------------------------------------------------- Step 9 Differential-expression plots---------------------------------------------------------------
-# 9.1 MA plot of shrunken fold changes
+# -------------------------------------------------------------- Step 9 Gene-to-gene correlation analysis ---------------------------------------------------------------
+# Use the existing VST matrix to calculate Pearson correlations between the expression profiles of all significant DEGs.
+# Obtain diagnosis information for the samples in the VST matrix.
+# Reorder metadata to match the VST matrix sample columns.
+gene_correlation_diagnosis <- meta_data_df[
+  colnames(vsd_matrix),
+  "diagnosis"
+]
+
+# Explicitly assign sample IDs as names to the diagnosis vector.
+names(gene_correlation_diagnosis) <- colnames(vsd_matrix)
+
+# Verify that all VST samples have corresponding metadata.
+stopifnot(
+  all(colnames(vsd_matrix) %in% rownames(meta_data_df))
+)
+
+# Confirm that diagnosis information is aligned with the VST matrix.
+stopifnot(
+  identical(names(gene_correlation_diagnosis), colnames(vsd_matrix))
+)
+
+# Inspect diagnostic group counts.
+print(table(gene_correlation_diagnosis, useNA = "ifany"))
+
+# Extract the Entrez Gene identifiers used as row names in the VST matrix.
+gene_correlation_ids <- as.character(results_significant$entrez_gene_id)
+
+# Check that every significant DEG has one non-missing, non-empty, unique identifier.
+if (
+  length(gene_correlation_ids) != nrow(results_significant) ||
+    anyNA(gene_correlation_ids) ||
+    any(!nzchar(gene_correlation_ids))
+) {
+  stop("Each significant DEG must have a non-missing Entrez Gene identifier.")
+}
+if (anyDuplicated(gene_correlation_ids)) {
+  stop("Duplicate Entrez Gene identifiers were found among the significant DEGs.")
+}
+
+# Confirm that every significant DEG is present in the existing VST expression matrix.
+missing_gene_correlation_ids <- setdiff(
+  gene_correlation_ids,
+  rownames(vsd_matrix)
+)
+if (length(missing_gene_correlation_ids) > 0L) {
+  stop(
+    "Significant DEG identifiers missing from vsd_matrix: ",
+    paste(missing_gene_correlation_ids, collapse = ", ")
+  )
+}
+
+# Extract all significant DEG expression profiles while retaining the sample columns and gene rows.
+gene_correlation_expression <- vsd_matrix[
+  gene_correlation_ids,
+  ,
+  drop = FALSE
+]
+
+# Confirm that there are enough samples and that the expression values support finite Pearson correlations.
+if (ncol(gene_correlation_expression) < 3L) {
+  stop("At least three samples are required for the gene-to-gene correlation analysis.")
+}
+if (any(!is.finite(gene_correlation_expression))) {
+  stop("The selected VST expression matrix contains missing or non-finite values.")
+}
+gene_expression_sd <- apply(gene_correlation_expression, 1L, stats::sd)
+if (any(!is.finite(gene_expression_sd) | gene_expression_sd == 0)) {
+  stop("At least one significant DEG has no finite expression variance across samples.")
+}
+
+# Calculate pairwise Pearson correlations between gene expression profiles across samples.
+# Transposing the matrix makes genes the variables and samples the observations for cor().
+gene_correlation_matrix <- stats::cor(
+  t(gene_correlation_expression),
+  method = "pearson"
+)
+
+# Verify the expected square matrix dimensions and finite correlation values.
+if (
+  !identical(
+    dim(gene_correlation_matrix),
+    c(length(gene_correlation_ids), length(gene_correlation_ids))
+  ) ||
+    any(!is.finite(gene_correlation_matrix))
+) {
+  stop("The gene correlation matrix has unexpected dimensions or non-finite values.")
+}
+
+# Label each matrix row and column with the gene symbol, when uniquely mapped, and its Entrez Gene ID.
+# Entrez Gene IDs are retained in every label so that genes remain identifiable when symbols are unavailable.
+gene_correlation_labels <- ifelse(
+  results_significant$mapping_status == "mapped" &
+    !is.na(results_significant$gene_symbol) &
+    nzchar(results_significant$gene_symbol),
+  paste0(results_significant$gene_symbol, " (", gene_correlation_ids, ")"),
+  paste0("Entrez ", gene_correlation_ids)
+)
+dimnames(gene_correlation_matrix) <- list(
+  gene_correlation_labels,
+  gene_correlation_labels
+)
+
+# Export the full Pearson correlation matrix as a CSV file.
+write.csv(
+  gene_correlation_matrix,
+  file = file.path(outpath, "Significant_DEGs_Gene_Correlation_Matrix.csv"),
+  row.names = TRUE,
+  na = ""
+)
+
+# Cluster genes using correlation distance (1 - Pearson r) and average linkage.
+# The same tree is used for rows and columns because this is a symmetric gene-by-gene matrix.
+gene_correlation_distance <- stats::as.dist(1 - gene_correlation_matrix)
+gene_correlation_tree <- stats::hclust(
+  gene_correlation_distance,
+  method = "average"
+)
+
+# Save the clustered gene-to-gene correlation heatmap as a PNG image.
+png(
+  filename = file.path(outpath, "Significant_DEGs_Gene_Correlation_Heatmap.png"),
+  width = 3000,
+  height = 3000,
+  res = 300
+)
+
+# Rows and columns represent significant DEGs; colours show Pearson correlation coefficients from -1 to +1.
+# Gene labels include Entrez Gene IDs. Both axes retain the average-linkage clustered order, while the dendrograms are hidden to reduce visual clutter.
+pheatmap(
+  gene_correlation_matrix,
+  color = grDevices::colorRampPalette(
+    c("#2166AC", "#F7F7F7", "#B2182B")
+  )(100),
+  breaks = seq(-1, 1, length.out = 101L),
+  cluster_rows = gene_correlation_tree,
+  cluster_cols = gene_correlation_tree,
+  treeheight_row = 0,
+  treeheight_col = 0,
+  clustering_method = "average",
+  border_color = NA,
+  show_rownames = TRUE,
+  show_colnames = TRUE,
+  fontsize = 6,
+  fontsize_row = 4,
+  fontsize_col = 4,
+  angle_col = 90,
+  main = "Pearson correlation among significant DEGs"
+)
+
+# Close the graphics device to complete and save the heatmap.
+dev.off()
+
+message(
+  "Gene-to-gene correlation matrix: ",
+  nrow(gene_correlation_matrix), " DEGs x ",
+  ncol(gene_correlation_matrix), " DEGs across ",
+  ncol(gene_correlation_expression), " samples."
+)
+
+
+# Obtain the diagnosis information for the samples in the VST matrix.
+# Reorder the metadata to match the VST matrix sample columns exactly.
+
+# Define the two diagnostic groups.
+diagnostic_groups <- c("control", "Alzheimer's disease")
+
+# Calculate and save a separate correlation matrix and heatmap for each group.
+for (group in diagnostic_groups) {
+
+  # Identify the samples belonging to the current diagnostic group.
+  group_samples <- names(gene_correlation_diagnosis)[
+    gene_correlation_diagnosis == group
+  ]
+
+  # Extract expression values for the same significant DEGs,
+  # restricted to samples belonging to the current group.
+  group_expression <- gene_correlation_expression[
+    ,
+    group_samples,
+    drop = FALSE
+  ]
+
+  # Check that sufficient samples are available.
+  if (ncol(group_expression) < 3L) {
+    stop("Insufficient samples for correlation analysis in: ", group)
+  }
+
+  # Calculate Pearson correlations between the 148 significant DEGs.
+  group_correlation_matrix <- stats::cor(
+    t(group_expression),
+    method = "pearson"
+  )
+
+  # Retain the same gene labels used in the combined heatmap.
+  dimnames(group_correlation_matrix) <- list(
+    gene_correlation_labels,
+    gene_correlation_labels
+  )
+
+  # Cluster genes using correlation distance and average linkage.
+  group_correlation_distance <- stats::as.dist(
+    1 - group_correlation_matrix
+  )
+
+  group_correlation_tree <- stats::hclust(
+    group_correlation_distance,
+    method = "average"
+  )
+
+  # Create a filename-safe group label.
+  group_filename <- if (group == "control") {
+    "Control"
+  } else {
+    "Alzheimers_Disease"
+  }
+
+  # Export the group-specific correlation matrix.
+  write.csv(
+    group_correlation_matrix,
+    file = file.path(
+      outpath,
+      paste0(group_filename, "_Significant_DEGs_Correlation_Matrix.csv")
+    ),
+    row.names = TRUE,
+    na = ""
+  )
+
+  # Save the group-specific correlation heatmap.
+  png(
+    filename = file.path(
+      outpath,
+      paste0(group_filename, "_Significant_DEGs_Correlation_Heatmap.png")
+    ),
+    width = 3000,
+    height = 3000,
+    res = 300
+  )
+
+  pheatmap(
+    group_correlation_matrix,
+    color = grDevices::colorRampPalette(
+      c("#2166AC", "#F7F7F7", "#B2182B")
+    )(100),
+    breaks = seq(-1, 1, length.out = 101L),
+    cluster_rows = group_correlation_tree,
+    cluster_cols = group_correlation_tree,
+    treeheight_row = 0,
+    treeheight_col = 0,
+    clustering_method = "average",
+    border_color = NA,
+    show_rownames = TRUE,
+    show_colnames = TRUE,
+    fontsize = 6,
+    fontsize_row = 4,
+    fontsize_col = 4,
+    angle_col = 90,
+    main = paste(
+      "Pearson correlation among significant DEGs:",
+      group
+    )
+  )
+
+  dev.off()
+
+  message(
+    group, ": ",
+    nrow(group_correlation_matrix), " DEGs across ",
+    ncol(group_expression), " samples."
+  )
+}
+
+# -------------------------------------------------------------- Step 10 Differential-expression plots---------------------------------------------------------------
+# 10.1 MA plot of shrunken fold changes
 # Open a PNG graphics device to save the MA plot.
 png(
   filename = file.path(outpath, "MA_plot.png"),
@@ -828,7 +1100,7 @@ plotMA(results_shrunken, alpha = 0.05, ylim = c(-2, 2))
 # Close the graphics device to complete and save the MA plot.
 dev.off()
 
-# 9.2 Volcano plot. Use adjusted p-values and the same significance labels as the exported results table.
+# 10.2 Volcano plot. Use adjusted p-values and the same significance labels as the exported results table.
 # Retain genes with available adjusted p-values for volcano plot visualisation.
 # Genes with missing adjusted p-values cannot be positioned meaningfully on the adjusted p-value axis and are therefore excluded.
 volcano_data <- results_df[!is.na(results_df$padj), , drop = FALSE]
@@ -872,7 +1144,7 @@ ggsave(
   dpi = 150
 )
 
-# 9.3 Heatmap of up to 10 significant genes. The label includes the Entrez ID even when a symbol is available, so the identifier is never lost.
+# 10.3 Heatmap of up to 10 significant genes. The label includes the Entrez ID even when a symbol is available, so the identifier is never lost.
 # Unmapped genes remain labelled by Entrez ID.
 # Generate the top significant genes heatmap only when at least one gene meets both predefined significance criteria.
 if (nrow(results_significant) > 0L) {
@@ -965,7 +1237,7 @@ if (nrow(results_significant) > 0L) {
   )
 }
 
-# -------------------------------------------------------------- Step 10 Record software versions---------------------------------------------------------------
+# -------------------------------------------------------------- Step 11 Record software versions---------------------------------------------------------------
 # Capture the R session information, including the R version, operating system details and versions of loaded packages.
 # Saving this information supports reproducibility by documenting the software environment used to perform the analysis.
 capture.output(
